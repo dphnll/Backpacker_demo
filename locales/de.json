@@ -642,6 +642,8 @@
   "share.link.include.budget": "Budget anzeigen",
   "share.link.placeholder": "Der Link erscheint nach der Veröffentlichung",
   "share.link.input.aria": "Link zum Teilen der Reise",
+  "share.link.recovery.action": "Bestehenden Link wiederherstellen",
+  "share.link.recovery.error": "Der Link für diese Reise konnte nicht bestätigt werden. Fügen Sie den aktiven Link ein und melden Sie sich als Inhaber an.",
   "share.link.copy": "Kopieren",
   "share.link.hint": "Nur der Autor kann die Reise verwalten; Gäste haben nur Lesezugriff.",
   "share.link.revoke": "Zugriff widerrufen",

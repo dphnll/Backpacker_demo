@@ -42,7 +42,7 @@ const ANALYTICS_DEFINITION_VERSION = "2026-06-25.1";
 const ONBOARDING_VERSION = "2026-06-25.1";
 const ONBOARDING_PREVIEW_PARAM = "onboarding";
 const TRAINER_VERSION = "2026-06-25.1";
-const APP_VERSION = "1.1.2.98";
+const APP_VERSION = "1.1.2.99";
 const APP_RELEASE_SUMMARY = "Clavelo доступен на семи языках интерфейса: русском, английском, французском, грузинском, немецком, армянском и упрощённом китайском.";
 const CHROME_EXTENSION_STORE_URL = "https://chromewebstore.google.com/detail/clavelo-travel-capture/okpfmpplfciccfddgibkcoliemfimifc";
 const IOS_INSTALL_DISMISS_KEY = `backpacker.iosInstall.dismissed.${APP_VERSION}`;
@@ -405,10 +405,10 @@ let ratesSource = "demo";
 let coverTargetTripId = null;
 let onboardingExitTracked = false;
 let supabaseClient = null;
-let tripShareSyncTimer = null;
-let tripShareSyncInFlight = false;
-// Повод последнего сообщения об осечке: один и тот же не повторяем.
-let tripShareSyncReported = "";
+const tripShareSyncJobs = new Map();
+const tripShareSyncInFlight = new Set();
+const tripShareSyncReports = new Map();
+let tripShareAuthOwnerId = "";
 let tripItemAttachmentsRequestVersion = 0;
 let tripItemAttachmentsPreviewsInFlight = false;
 let tripDraftPendingSaveTimer = null;
@@ -1112,11 +1112,14 @@ function clearSignedOutAccountState() {
   }
   window.clearTimeout(tripDraftPendingSaveTimer);
   window.clearTimeout(privateTripSyncState.timer);
-  window.clearTimeout(tripShareSyncTimer);
+  for (const job of tripShareSyncJobs.values()) window.clearTimeout(job.timer);
+  tripShareSyncJobs.clear();
+  tripShareSyncInFlight.clear();
+  tripShareSyncReports.clear();
+  setTripShareAuthOwner(null);
+  resetTripShareRecovery();
   stopRecoverableAuthCooldownTimer();
   tripDraftPendingSaveTimer = null;
-  tripShareSyncTimer = null;
-  tripShareSyncReported = "";
   supabaseAnalyticsSessionPromise = null;
   // Invalidate voice callbacks before stopping, so sign-out cannot trigger transcription.
   const recorder = tripDraftAiState.mediaRecorder;
@@ -1217,6 +1220,7 @@ function subscribeRecoverableAuthChanges() {
       clearSignedOutAccountState();
       return;
     }
+    setTripShareAuthOwner(session?.user);
     // verifyOtp can emit SIGNED_IN/USER_UPDATED before its promise resolves.
     // Keep account-owned loading paused until the OTP result and, for an
     // anonymous upgrade, the same-UID invariant have both been verified.
@@ -1248,17 +1252,17 @@ function getSharePayloadFromUrl() {
   return hash.slice("#share=".length);
 }
 
-async function ensureSupabaseOwnerSession() {
+async function ensureSupabaseOwnerSession({ returnSession = false } = {}) {
   const version = authStateVersion;
   const client = getSupabaseClient();
   if (!client) throw new Error("supabase_not_configured");
   const current = await client.auth.getSession();
   assertCurrentAuthState(version);
-  if (current.data.session?.access_token) return current.data.session.access_token;
+  if (current.data.session?.access_token) return returnSession ? current.data.session : current.data.session.access_token;
   const created = await client.auth.signInAnonymously();
   assertCurrentAuthState(version);
   if (created.error || !created.data.session?.access_token) throw created.error || new Error("anonymous_auth_failed");
-  return created.data.session.access_token;
+  return returnSession ? created.data.session : created.data.session.access_token;
 }
 
 async function getExistingSupabaseAccessToken() {
@@ -1305,7 +1309,9 @@ async function captureAppReferralArrival({ hadExistingSession = true } = {}) {
   }
 }
 
-async function callTripShareFunction(action, payload = {}, { requireOwner = false, useExistingSession = false, ensureSession = false } = {}) {
+async function callTripShareFunction(action, payload = {}, {
+  requireOwner = false, useExistingSession = false, ensureSession = false, expectedShareOwnerId,
+} = {}) {
   const version = authStateVersion;
   const config = getSupabaseConfig();
   const url = getTripShareFunctionUrl();
@@ -1314,7 +1320,18 @@ async function callTripShareFunction(action, payload = {}, { requireOwner = fals
     "Content-Type": "application/json",
     apikey: config.anonKey,
   };
-  if (requireOwner) {
+  let requestOwnerId = "";
+  if (expectedShareOwnerId !== undefined) {
+    const session = requireOwner
+      ? await ensureSupabaseOwnerSession({ returnSession: true })
+      : (await getSupabaseClient()?.auth.getSession())?.data?.session;
+    requestOwnerId = session?.user?.id || "";
+    if (!session?.access_token || !requestOwnerId || requestOwnerId !== tripShareAuthOwnerId
+      || (expectedShareOwnerId && requestOwnerId !== expectedShareOwnerId)) {
+      throw new Error("share_owner_unverified");
+    }
+    headers.Authorization = `Bearer ${session.access_token}`;
+  } else if (requireOwner) {
     headers.Authorization = `Bearer ${await ensureSupabaseOwnerSession()}`;
   } else if (ensureSession) {
     headers.Authorization = `Bearer ${await getSupabaseAnalyticsAccessToken()}`;
@@ -1331,12 +1348,13 @@ async function callTripShareFunction(action, payload = {}, { requireOwner = fals
   });
   const data = await response.json().catch(() => ({}));
   assertCurrentAuthState(version);
+  if (requestOwnerId && requestOwnerId !== tripShareAuthOwnerId) throw new Error("share_owner_unverified");
   if (!response.ok) {
     const error = new Error(data.error || `trip_share_${action}_failed`);
     error.status = response.status;
     throw error;
   }
-  return data;
+  return requestOwnerId ? { ...data, verifiedOwnerId: requestOwnerId } : data;
 }
 
 function getTripDraftLocale() {
@@ -2771,7 +2789,7 @@ function getHomeProfileLabel() {
 
 function getHomeTripStatusLabel(tripId) {
   const trip = tripStore.trips.find((entry) => entry.id === tripId);
-  const record = shareRecords[tripId];
+  const record = getTripShareRecord(tripId);
   if (record?.shareId && !record.revoked) {
     return window.t(trip?.state?.trip?.isGroupTrip === true
       ? "home.trip.status.group.owner"
@@ -4692,6 +4710,7 @@ async function startGroupTripJoin() {
 
 async function refreshGroupTripContext() {
   const version = authStateVersion;
+  const tripState = state;
   const record = getTripShareRecord();
   if (isReadOnlyMode() || !isCurrentGroupTrip() || !record?.shareId || record.revoked) {
     groupTripContext = { loading: false, participants: [] };
@@ -4702,13 +4721,13 @@ async function refreshGroupTripContext() {
   renderGroupTripShareSurface();
   try {
     const payload = await callTripShareFunction("get_group_context", { tripId: state.trip.id }, { requireOwner: true });
-    if (version !== authStateVersion) return;
+    if (version !== authStateVersion || state !== tripState) return;
     groupTripContext = {
       loading: false,
       participants: Array.isArray(payload.participants) ? payload.participants : [],
     };
   } catch {
-    if (version !== authStateVersion) return;
+    if (version !== authStateVersion || state !== tripState) return;
     groupTripContext = { loading: false, participants: [] };
   }
   renderGroupTripShareSurface();
@@ -4785,6 +4804,7 @@ function renderOrganizerGroupMaterials() {
 
 async function loadOrganizerGroupMaterials() {
   const version = authStateVersion;
+  const tripState = state;
   if (!isCurrentGroupTrip() || isReadOnlyMode() || organizerGroupMaterialsState.loading) return;
   if (organizerGroupMaterialsState.loadedTripId === state.trip.id) {
     renderOrganizerGroupMaterials();
@@ -4794,9 +4814,9 @@ async function loadOrganizerGroupMaterials() {
   renderOrganizerGroupMaterials();
   try {
     await ensureSupabaseOwnerSession();
-    if (version !== authStateVersion) return;
+    if (version !== authStateVersion || state !== tripState) return;
     const rows = await getTripItemAttachmentsClientApi().listTripItemAttachments(getSupabaseClient(), getOrganizerMaterialScope());
-    if (version !== authStateVersion) return;
+    if (version !== authStateVersion || state !== tripState) return;
     const sharedIds = new Set(getOrganizerGroupMaterials().map((entry) => entry.id));
     organizerGroupMaterialsState = {
       ...organizerGroupMaterialsState,
@@ -4805,7 +4825,7 @@ async function loadOrganizerGroupMaterials() {
       loading: false,
     };
   } catch (error) {
-    if (version !== authStateVersion) return;
+    if (version !== authStateVersion || state !== tripState) return;
     organizerGroupMaterialsState = {
       ...organizerGroupMaterialsState,
       error: getLocalizedTripItemAttachmentErrorMessage(error, "share.organizer.materials.error.list"),
@@ -4819,6 +4839,8 @@ async function loadOrganizerGroupMaterials() {
 async function saveOrganizerProgramInfo(event) {
   event.preventDefault();
   if (!isCurrentGroupTrip() || isReadOnlyMode()) return;
+  const tripState = state;
+  const version = authStateVersion;
   const rawAmount = $("#organizerProgramPriceAmount").value.trim();
   const amount = rawAmount ? window.BackpackerFinancial.parseMoney(rawAmount) : 0;
   if (rawAmount && (!window.BackpackerFinancial.isValidMoney(rawAmount) || amount <= 0)) {
@@ -4835,20 +4857,21 @@ async function saveOrganizerProgramInfo(event) {
   saveState();
   try {
     if (getActiveTripShareMode() === "organizer") await updatePublishedTripShare({ includeBudget: false });
-    showToast(window.t("share.organizer.program.saved"));
+    if (isActiveShareView(tripState, version)) showToast(window.t("share.organizer.program.saved"));
   } catch {
-    showToast(window.t("share.organizer.program.save.error"));
+    if (isActiveShareView(tripState, version)) showToast(window.t("share.organizer.program.save.error"));
   }
 }
 
 async function uploadOrganizerGroupMaterial(file) {
   const version = authStateVersion;
+  const tripState = state;
   if (!file || organizerGroupMaterialsState.uploading || isReadOnlyMode() || !isCurrentGroupTrip()) return;
   organizerGroupMaterialsState = { ...organizerGroupMaterialsState, error: "", uploading: true };
   renderOrganizerGroupMaterials();
   try {
     await ensureSupabaseOwnerSession();
-    if (version !== authStateVersion) return;
+    if (!isActiveShareView(tripState, version)) return;
     const attachment = await getTripItemAttachmentsClientApi().uploadTripItemAttachment(
       getSupabaseClient(),
       getOrganizerMaterialScope(),
@@ -4857,33 +4880,37 @@ async function uploadOrganizerGroupMaterial(file) {
     if (version !== authStateVersion) return;
     const descriptor = getGroupTripCore().normalizeGroupMaterialDescriptor(attachment);
     if (!descriptor) throw new Error("attachment_descriptor_invalid");
-    state.trip.groupMaterials = getGroupTripCore().normalizeGroupMaterials([...getOrganizerGroupMaterials(), descriptor]);
-    organizerGroupMaterialsState = {
-      ...organizerGroupMaterialsState,
-      attachments: [...organizerGroupMaterialsState.attachments, attachment],
-      loadedTripId: state.trip.id,
-    };
-    saveState();
+    const saved = persistShareTripPatch(tripState.trip.id, (trip) => {
+      trip.groupMaterials = getGroupTripCore().normalizeGroupMaterials([...(trip.groupMaterials || []), descriptor]);
+    });
+    if (isActiveShareView(tripState, version)) {
+      organizerGroupMaterialsState = {
+        ...organizerGroupMaterialsState,
+        attachments: [...organizerGroupMaterialsState.attachments, attachment],
+        loadedTripId: tripState.trip.id,
+      };
+    }
     try {
-      if (getActiveTripShareMode() === "organizer") await updatePublishedTripShare({ includeBudget: false });
-      showToast(window.t("share.organizer.materials.added"));
+      if (saved?.trip.isGroupTrip) await updatePublishedTripShare({ includeBudget: false }, saved);
+      if (isActiveShareView(tripState, version)) showToast(window.t("share.organizer.materials.added"));
     } catch {
-      if (version !== authStateVersion) return;
+      if (!isActiveShareView(tripState, version)) return;
       organizerGroupMaterialsState = {
         ...organizerGroupMaterialsState,
         error: window.t("share.organizer.materials.sync.error"),
       };
     }
   } catch (error) {
-    if (version !== authStateVersion) return;
+    if (!isActiveShareView(tripState, version)) return;
     organizerGroupMaterialsState = {
       ...organizerGroupMaterialsState,
       error: getLocalizedTripItemAttachmentErrorMessage(error, "share.organizer.materials.error.add"),
     };
   } finally {
-    if (version !== authStateVersion) return;
-    organizerGroupMaterialsState = { ...organizerGroupMaterialsState, uploading: false };
-    renderOrganizerGroupMaterials();
+    if (state === tripState && version === authStateVersion) {
+      organizerGroupMaterialsState = { ...organizerGroupMaterialsState, uploading: false };
+      renderOrganizerGroupMaterials();
+    }
   }
 }
 
@@ -4923,6 +4950,8 @@ async function openOrganizerGroupMaterial(materialId) {
 }
 
 async function deleteOrganizerGroupMaterial(materialId) {
+  const tripState = state;
+  const version = authStateVersion;
   const material = getOrganizerGroupMaterials().find((entry) => entry.id === materialId);
   const attachment = getOrganizerAttachmentById(materialId);
   if (!material || !attachment || organizerGroupMaterialsState.deletingId) return;
@@ -4931,29 +4960,37 @@ async function deleteOrganizerGroupMaterial(materialId) {
   renderOrganizerGroupMaterials();
   try {
     await getTripItemAttachmentsClientApi().deleteTripItemAttachment(getSupabaseClient(), attachment);
-    state.trip.groupMaterials = getOrganizerGroupMaterials().filter((entry) => entry.id !== materialId);
-    organizerGroupMaterialsState = {
-      ...organizerGroupMaterialsState,
-      attachments: organizerGroupMaterialsState.attachments.filter((entry) => entry.id !== materialId),
-    };
-    saveState();
+    if (version !== authStateVersion) return;
+    const saved = persistShareTripPatch(tripState.trip.id, (trip) => {
+      trip.groupMaterials = getGroupTripCore().normalizeGroupMaterials(trip.groupMaterials).filter((entry) => entry.id !== materialId);
+    });
+    if (isActiveShareView(tripState, version)) {
+      organizerGroupMaterialsState = {
+        ...organizerGroupMaterialsState,
+        attachments: organizerGroupMaterialsState.attachments.filter((entry) => entry.id !== materialId),
+      };
+    }
     try {
-      if (getActiveTripShareMode() === "organizer") await updatePublishedTripShare({ includeBudget: false });
-      showToast(window.t("share.organizer.materials.removed"));
+      if (saved?.trip.isGroupTrip) await updatePublishedTripShare({ includeBudget: false }, saved);
+      if (isActiveShareView(tripState, version)) showToast(window.t("share.organizer.materials.removed"));
     } catch {
+      if (!isActiveShareView(tripState, version)) return;
       organizerGroupMaterialsState = {
         ...organizerGroupMaterialsState,
         error: window.t("share.organizer.materials.sync.error"),
       };
     }
   } catch (error) {
+    if (!isActiveShareView(tripState, version)) return;
     organizerGroupMaterialsState = {
       ...organizerGroupMaterialsState,
       error: getLocalizedTripItemAttachmentErrorMessage(error, "share.organizer.materials.error.remove"),
     };
   } finally {
-    organizerGroupMaterialsState = { ...organizerGroupMaterialsState, deletingId: "" };
-    renderOrganizerGroupMaterials();
+    if (state === tripState && version === authStateVersion) {
+      organizerGroupMaterialsState = { ...organizerGroupMaterialsState, deletingId: "" };
+      renderOrganizerGroupMaterials();
+    }
   }
 }
 
@@ -5067,7 +5104,7 @@ function renderGroupTripShareSurface() {
 }
 
 function getActiveTripShareMode(record = getTripShareRecord()) {
-  if (!record?.shareId || record.revoked) return null;
+  if (!record?.shareId || isRevokedTripShareRecord(record)) return null;
   return isCurrentGroupTrip() ? "organizer" : "ordinary";
 }
 
@@ -5109,38 +5146,59 @@ async function confirmShareModeSwitch() {
   }
 }
 
+function persistShareTripPatch(tripId, patchTrip) {
+  if (state.trip.id === tripId && !isReadOnlyMode()) {
+    patchTrip(state.trip);
+    saveState();
+    return state;
+  }
+  const entry = tripStore.trips.find(({ id }) => id === tripId);
+  if (!entry) return null;
+  patchTrip(entry.state.trip);
+  entry.updatedAt = new Date().toISOString();
+  persistTripStore();
+  return entry.state;
+}
+
+function persistShareMode(tripId, { isGroupTrip, shareModeEpoch }) {
+  persistShareTripPatch(tripId, (trip) => Object.assign(trip, { isGroupTrip, shareModeEpoch }));
+}
+
 async function switchTripShareMode(targetMode) {
+  const tripState = state;
+  const version = authStateVersion;
   const record = getTripShareRecord();
-  const previousIsGroupTrip = isCurrentGroupTrip();
-  const previousShareModeEpoch = state.trip.shareModeEpoch || "";
   if (!record?.shareId || record.revoked) return false;
   try {
-    state.trip.isGroupTrip = targetMode === "organizer";
-    state.trip.shareModeEpoch = new Date().toISOString();
-    if (targetMode === "ordinary") {
-      const budgetInput = $("#tripLinkIncludeBudget");
-      if (budgetInput) budgetInput.checked = true;
-    }
-    const nextRecord = await publishTripShare({
+    const verified = await verifyTripShareRecord(tripState.trip.id);
+    if (!verified || !isActiveShareView(tripState, version)) return false;
+    const nextTrip = {
+      ...tripState.trip,
+      isGroupTrip: targetMode === "organizer",
+      shareModeEpoch: new Date().toISOString(),
+    };
+    await publishTripShare({
       includeBudget: targetMode === "ordinary",
       rotateToken: true,
-    });
-    saveState();
+    }, { ...tripState, trip: nextTrip });
+    if (version !== authStateVersion) return false;
+    persistShareMode(tripState.trip.id, nextTrip);
+    if (!isActiveShareView(tripState, version)) return true;
     groupTripContext = { loading: false, participants: [] };
     openShareModePanel = targetMode;
-    renderTripLinkOptions(nextRecord);
+    renderTripLinkOptions();
     if (targetMode === "organizer") {
       await refreshGroupTripContext();
+      if (!isActiveShareView(tripState, version)) return true;
       await loadOrganizerGroupMaterials();
     }
+    if (!isActiveShareView(tripState, version)) return true;
     showToast(window.t(targetMode === "organizer"
       ? "share.mode.switch.done.organizer"
       : "share.mode.switch.done.ordinary"));
     return true;
   } catch {
-    state.trip.isGroupTrip = previousIsGroupTrip;
-    state.trip.shareModeEpoch = previousShareModeEpoch;
-    saveState();
+    if (!isActiveShareView(tripState, version)) return false;
     openShareModePanel = null;
     renderGroupTripShareSurface();
     showToast(window.t("share.mode.switch.error"));
@@ -5159,30 +5217,36 @@ async function completeGroupTripPublish(tripId = state?.trip?.id, { rotateToken 
     }
     openTrip(tripId, { refreshProposals: false });
   }
-  const wasGroupTrip = isCurrentGroupTrip();
-  const previousShareModeEpoch = state.trip.shareModeEpoch || "";
-  if (!getActiveTripShareMode()) state.trip.shareModeEpoch = new Date().toISOString();
-  state.trip.isGroupTrip = true;
+  const tripState = state;
+  const version = authStateVersion;
+  const nextTrip = {
+    ...tripState.trip,
+    isGroupTrip: true,
+    shareModeEpoch: getActiveTripShareMode() ? tripState.trip.shareModeEpoch : new Date().toISOString(),
+  };
+  const nextState = { ...tripState, trip: nextTrip };
   try {
-    const record = rotateToken
-      ? await publishTripShare({ includeBudget: false, rotateToken: true })
-      : await ensureTripSharePublished({ includeBudget: false });
-    saveState();
+    if (rotateToken) await publishTripShare({ includeBudget: false, rotateToken: true }, nextState);
+    else await ensureTripSharePublished({ includeBudget: false }, nextState);
+    if (version !== authStateVersion) return false;
+    persistShareMode(tripId, nextTrip);
+    if (readPendingGroupTripIntent()?.tripId === tripId) clearPendingGroupTripIntent();
+    if (!isActiveShareView(tripState, version)) return true;
     authorExpenseProposals = [];
     authorItemProposals = [];
     renderProposalInbox();
     renderEstimateProposalControls();
-    clearPendingGroupTripIntent();
     if (!$("#shareSheet")?.classList.contains("open")) openShareSheet();
     openShareModePanel = "organizer";
-    renderTripLinkOptions(record);
+    renderTripLinkOptions();
     await refreshGroupTripContext();
+    if (!isActiveShareView(tripState, version)) return true;
     await loadOrganizerGroupMaterials();
+    if (!isActiveShareView(tripState, version)) return true;
     showToast(window.t("share.group.published"));
     return true;
   } catch {
-    state.trip.isGroupTrip = wasGroupTrip;
-    state.trip.shareModeEpoch = previousShareModeEpoch;
+    if (!isActiveShareView(tripState, version)) return false;
     renderGroupTripShareSurface();
     showToast(window.t(isSupabaseConfigured() ? "share.group.publish.error" : "share.link.supabase.missing"));
     return false;
@@ -5191,12 +5255,22 @@ async function completeGroupTripPublish(tripId = state?.trip?.id, { rotateToken 
 
 async function startGroupTripPublish() {
   if (isReadOnlyMode()) return;
+  const tripState = state;
+  const version = authStateVersion;
   const activeMode = getActiveTripShareMode();
   if (activeMode === "organizer") {
     openShareModePanel = openShareModePanel === "organizer" ? null : "organizer";
     if (openShareModePanel === "organizer") {
       renderTripLinkOptions();
+      try {
+        await verifyTripShareRecord(tripState.trip.id);
+      } catch {
+        // An unverified legacy record has no link controls.
+      }
+      if (!isActiveShareView(tripState, version)) return;
+      renderTripLinkOptions();
       await refreshGroupTripContext();
+      if (!isActiveShareView(tripState, version)) return;
       await loadOrganizerGroupMaterials();
     } else {
       renderGroupTripShareSurface();
@@ -5212,17 +5286,18 @@ async function startGroupTripPublish() {
 
 async function activateOrganizerMode({ switchFrom = "" } = {}) {
   const version = authStateVersion;
+  const tripState = state;
   try {
     await ensureSupabaseOwnerSession();
     const user = await refreshRecoverableAuthSession();
-    if (version !== authStateVersion) return;
+    if (!isActiveShareView(tripState, version)) return;
     const intent = createPendingGroupTripIntent("publish_group", user, { switchFrom });
     if (!getGroupTripCore()?.hasDurableEmailIdentity(user)) {
       openGroupTripIdentitySheet(intent);
       return;
     }
     const profile = await loadMyProfile({ createSession: false });
-    if (version !== authStateVersion) return;
+    if (!isActiveShareView(tripState, version)) return;
     if (!profile?.displayName) {
       openGroupTripIdentitySheet(intent, { profileRequired: true });
       return;
@@ -5233,7 +5308,7 @@ async function activateOrganizerMode({ switchFrom = "" } = {}) {
       await completeGroupTripPublish(state.trip.id);
     }
   } catch {
-    if (version !== authStateVersion) return;
+    if (!isActiveShareView(tripState, version)) return;
     showToast(window.t(isSupabaseConfigured() ? "share.group.publish.error" : "share.link.supabase.missing"));
   }
 }
@@ -5244,10 +5319,17 @@ async function resumePendingGroupTripIntent(user = null) {
   if (!intent) return { handled: false, status: "no_intent" };
   if (intent.action === "publish_group" && state?.trip?.id !== intent.tripId) {
     const pendingTrip = tripStore.trips.find((entry) => entry.id === intent.tripId);
-    if (pendingTrip) openTrip(intent.tripId, { refreshProposals: false });
+    if (!pendingTrip) {
+      clearPendingGroupTripIntent();
+      showToast(window.t("share.group.intent.invalid"));
+      return { handled: true, status: "invalid_trip" };
+    }
+    openTrip(intent.tripId, { refreshProposals: false });
   }
+  const tripState = state;
   const authUser = user || await refreshRecoverableAuthSession();
   if (version !== authStateVersion) return { handled: false, status: "signed_out" };
+  if (intent.action === "publish_group" && state !== tripState) return { handled: false, status: "trip_changed" };
   const decision = getGroupTripCore()?.getPendingGroupTripResumeDecision(intent, authUser);
   if (decision?.status === "uid_mismatch") {
     clearPendingGroupTripIntent();
@@ -5260,6 +5342,7 @@ async function resumePendingGroupTripIntent(user = null) {
   }
   const profile = await loadMyProfile({ createSession: false });
   if (version !== authStateVersion) return { handled: false, status: "signed_out" };
+  if (intent.action === "publish_group" && state !== tripState) return { handled: false, status: "trip_changed" };
   if (!profile?.displayName) {
     openGroupTripIdentitySheet(intent, { profileRequired: true });
     return { handled: true, status: "profile_required" };
@@ -5269,12 +5352,11 @@ async function resumePendingGroupTripIntent(user = null) {
   if (intent.action === "join") {
     return { handled: await joinGroupTripByShareId(intent.shareId), status: "join" };
   }
-  return {
-    handled: intent.switchFrom === "ordinary" && getActiveTripShareMode() === "ordinary"
-      ? await switchTripShareMode("organizer")
-      : await completeGroupTripPublish(intent.tripId),
-    status: "publish_group",
-  };
+  const handled = intent.switchFrom === "ordinary" && getActiveTripShareMode() === "ordinary"
+    ? await switchTripShareMode("organizer")
+    : await completeGroupTripPublish(intent.tripId);
+  if (handled && readPendingGroupTripIntent()?.tripId === intent.tripId) clearPendingGroupTripIntent();
+  return { handled, status: "publish_group" };
 }
 
 async function openReceivedTrip(shareId) {
@@ -5885,6 +5967,7 @@ function renderShareRoleBanner() {
 
 async function refreshAuthorExpenseProposals() {
   const version = authStateVersion;
+  const tripState = state;
   if (isReadOnlyMode() || isCurrentGroupTrip() || !state?.trip?.id) {
     authorExpenseProposals = [];
     authorItemProposals = [];
@@ -5895,7 +5978,7 @@ async function refreshAuthorExpenseProposals() {
     callTripShareFunction("list_expense_proposals", { tripId: state.trip.id }, { requireOwner: true }),
     callTripShareFunction("list_item_proposals", { tripId: state.trip.id }, { requireOwner: true }),
   ]);
-  if (version !== authStateVersion) return;
+  if (version !== authStateVersion || state !== tripState) return;
   authorExpenseProposals = expenseResult.status === "fulfilled" ? (expenseResult.value.proposals || []) : [];
   authorItemProposals = itemResult.status === "fulfilled" ? (itemResult.value.proposals || []) : [];
   renderProposalInbox();
@@ -5903,25 +5986,21 @@ async function refreshAuthorExpenseProposals() {
 }
 
 async function syncCurrentTripShareBeforeAccept() {
-  const record = getTripShareRecord();
-  const includeBudget = record?.includeBudget !== false;
-  await callTripShareFunction("update", {
-    tripId: state.trip.id,
-    token: record?.token || "",
-    includeBudget,
-    schemaVersion: TRIP_SHARE_SCHEMA_VERSION,
-    state: buildPublishedTripState({ includeBudget }),
-  }, { requireOwner: true });
+  if (!await updatePublishedTripShare()) throw new Error("share_record_unverified");
 }
 
 async function acceptExpenseProposal(proposalId) {
+  const tripState = state;
+  const version = authStateVersion;
   if (resolvingExpenseProposalIds.has(proposalId)) return;
   resolvingExpenseProposalIds.add(proposalId);
   renderProposalInbox();
   try {
     const previousItems = structuredClone(state.items);
     await syncCurrentTripShareBeforeAccept();
+    if (!isActiveShareView(tripState, version)) return;
     const payload = await callTripShareFunction("accept_expense_proposal", { proposalId }, { requireOwner: true });
+    if (!isActiveShareView(tripState, version)) return;
     if (payload.state) {
       state = normalizeState(payload.state);
       saveState();
@@ -5956,13 +6035,17 @@ async function rejectExpenseProposal(proposalId) {
 }
 
 async function acceptItemProposal(proposalId) {
+  const tripState = state;
+  const version = authStateVersion;
   if (resolvingItemProposalIds.has(proposalId)) return;
   resolvingItemProposalIds.add(proposalId);
   renderProposalInbox();
   try {
     const previousItems = structuredClone(state.items);
     await syncCurrentTripShareBeforeAccept();
+    if (!isActiveShareView(tripState, version)) return;
     const payload = await callTripShareFunction("accept_item_proposal", { proposalId }, { requireOwner: true });
+    if (!isActiveShareView(tripState, version)) return;
     if (payload.state) {
       state = normalizeState(payload.state);
       saveState();
@@ -8280,11 +8363,13 @@ function openShareSheet() {
   renderSharePreview();
   $("#tripPdfOptions")?.classList.add("hidden");
   $("#tripLinkOptions")?.classList.add("hidden");
+  $("#tripLinkIncludeBudget").checked = true;
   $("#openTripLinkButton").hidden = isReadOnlyMode();
   $("#shareTripTextButton").hidden = isReadOnlyMode();
   $("#downloadEstimateButton").hidden = isReadOnlyMode() && !canShowBudget();
   $("#openTripPdfOptionsButton").hidden = isReadOnlyMode() && !canShowBudget();
-  renderGroupTripShareSurface();
+  resetTripShareRecovery();
+  renderTripLinkOptions();
   openSheet("shareSheet");
   trackEvent("share_opened", { ...getTripAnalyticsContext(), share_context: "trip" });
 }
@@ -8294,22 +8379,86 @@ function renderSharePreview() {
   if (target) target.textContent = buildShareText(false);
 }
 
-function getTripShareRecord() {
-  return shareRecords[state.trip.id] || null;
+function getTripShareRecord(tripId = state.trip.id) {
+  const record = shareRecords[tripId];
+  return record?.tripId === tripId ? record : null;
 }
 
-function saveTripShareRecord(record) {
-  shareRecords[state.trip.id] = {
+function setTripShareAuthOwner(user) {
+  const ownerId = user?.id || "";
+  if (ownerId === tripShareAuthOwnerId) return;
+  tripShareAuthOwnerId = ownerId;
+  resetTripShareRecovery();
+  if ($("#shareSheet")?.classList.contains("open")) renderTripLinkOptions();
+}
+
+function saveTripShareRecord(tripId, record) {
+  const saved = shareRecords[tripId] = {
     ...record,
-    tripId: state.trip.id,
+    tripId,
+    verifiedTripId: tripId,
     updatedAt: new Date().toISOString(),
   };
   persistShareRecords();
+  return saved;
 }
 
-function removeTripShareRecord() {
-  delete shareRecords[state.trip.id];
-  persistShareRecords();
+function getVerifiedTripShareRecord(tripId = state.trip.id) {
+  const record = getTripShareRecord(tripId);
+  if (!tripShareAuthOwnerId || record?.verifiedTripId !== tripId || record.verifiedOwnerId !== tripShareAuthOwnerId) return null;
+  return record;
+}
+
+function isRevokedTripShareRecord(record) {
+  return record?.revoked === true || record?.lastSyncError === "share_revoked";
+}
+
+function isSameShareGeneration(left, right) {
+  return left?.token === right?.token && left?.shareId === right?.shareId && left?.revoked === right?.revoked;
+}
+
+function isActiveShareView(tripState, version) {
+  return version === authStateVersion && state === tripState && currentScreen === "trip" && !isReadOnlyMode();
+}
+
+async function readOwnedTripShare(tripId, token) {
+  if (!tripShareAuthOwnerId) throw new Error("share_owner_unverified");
+  const payload = await callTripShareFunction("read", { token }, { expectedShareOwnerId: tripShareAuthOwnerId });
+  if (payload.tripId !== tripId || !payload.shareId) {
+    throw new Error("share_record_mismatch");
+  }
+  if (payload.isOwner !== true) throw new Error("share_owner_unverified");
+  return payload;
+}
+
+async function verifyTripShareRecord(tripId) {
+  const existing = getTripShareRecord(tripId);
+  if (!existing?.token || existing.orphaned || isRevokedTripShareRecord(existing)) return null;
+  const verified = getVerifiedTripShareRecord(tripId);
+  if (verified) return verified;
+  if (existing.verifiedOwnerId && existing.verifiedOwnerId !== tripShareAuthOwnerId) return null;
+  const version = authStateVersion;
+  const ownerId = tripShareAuthOwnerId;
+  let payload;
+  try {
+    payload = await readOwnedTripShare(tripId, existing.token);
+    if (payload.shareId !== existing.shareId) throw new Error("share_record_mismatch");
+  } catch (error) {
+    if (version === authStateVersion && ownerId === tripShareAuthOwnerId && getTripShareRecord(tripId) === existing) {
+      quarantineTripShareRecord(tripId, error);
+    }
+    throw error;
+  }
+  assertCurrentAuthState(version);
+  if (ownerId !== tripShareAuthOwnerId) return null;
+  const current = getTripShareRecord(tripId);
+  if (current !== existing) {
+    const verified = getVerifiedTripShareRecord(tripId);
+    return verified?.token === existing.token && !verified.orphaned ? verified : null;
+  }
+  return saveTripShareRecord(tripId, {
+    ...existing, verifiedOwnerId: payload.verifiedOwnerId, includeBudget: payload.includeBudget !== false, revoked: false,
+  });
 }
 
 function buildTripShareUrl(token) {
@@ -8318,47 +8467,58 @@ function buildTripShareUrl(token) {
   return url.toString();
 }
 
-function buildPublishedTripState({ includeBudget = true } = {}) {
-  if (isCurrentGroupTrip()) includeBudget = false;
-  const published = normalizeState(structuredClone(state));
+function buildPublishedTripState({ includeBudget = true } = {}, tripState = state) {
+  const isGroup = tripState.trip.isGroupTrip === true;
+  if (isGroup) includeBudget = false;
+  const published = normalizeState(structuredClone(tripState));
   const entry = tripStore.trips.find((trip) => trip.id === published.trip.id);
   if (entry?.coverDataUrl) published.trip.coverDataUrl = entry.coverDataUrl;
   delete published.trip.aiSourceText;
   delete published.trip.preferencesText;
   delete published.trip.datePrecision;
   delete published.trip.dateSourceText;
-  if (!isCurrentGroupTrip()) getGroupTripCore()?.stripOrganizerFields(published);
+  if (!isGroup) getGroupTripCore()?.stripOrganizerFields(published);
   return includeBudget ? published : window.BackpackerFinancial.stripFinancialFields(published);
 }
 
-async function publishTripShare(options = {}) {
-  const existing = getTripShareRecord();
-  const includeBudget = isCurrentGroupTrip() ? false : options.includeBudget !== false;
-  const mustRotateToken = Boolean(existing?.shareId && !existing?.token);
-  const rotateToken = options.rotateToken === true || mustRotateToken;
-  if (mustRotateToken) {
-    await callTripShareFunction("revoke", { tripId: state.trip.id }, { requireOwner: true }).catch(() => {});
-    removeTripShareRecord();
+async function publishTripShare(options = {}, tripState = state) {
+  const tripId = tripState.trip.id;
+  const version = authStateVersion;
+  const ownerId = tripShareAuthOwnerId;
+  const existing = getTripShareRecord(tripId);
+  const republishRevoked = isRevokedTripShareRecord(existing);
+  const verified = getVerifiedTripShareRecord(tripId);
+  if (existing?.verifiedOwnerId && existing.verifiedOwnerId !== ownerId) throw new Error("share_owner_unverified");
+  if (shareRecords[tripId] && !republishRevoked && (!verified || verified.orphaned)) {
+    throw new Error("share_record_unverified");
   }
-  const payload = await callTripShareFunction("publish", {
-    tripId: state.trip.id,
+  const includeBudget = tripState.trip.isGroupTrip !== true
+    && (!republishRevoked || Boolean(verified))
+    && options.includeBudget !== false;
+  const published = buildPublishedTripState({ includeBudget }, tripState);
+  const action = republishRevoked ? "republish_revoked" : "publish";
+  const payload = await callTripShareFunction(action, {
+    tripId,
     includeBudget,
-    rotateToken,
+    rotateToken: options.rotateToken === true,
     schemaVersion: TRIP_SHARE_SCHEMA_VERSION,
-    state: buildPublishedTripState({ includeBudget }),
-  }, { requireOwner: true });
-  const token = payload.token || existing?.token || "";
-  const record = {
-    shareId: payload.shareId || existing?.shareId || "",
-    token,
+    state: published,
+  }, { requireOwner: true, expectedShareOwnerId: ownerId });
+  assertCurrentAuthState(version);
+  if (payload.verifiedOwnerId !== tripShareAuthOwnerId) throw new Error("share_owner_unverified");
+  if (!payload.shareId || !payload.token) throw new Error("share_response_invalid");
+  if (!isSameShareGeneration(getTripShareRecord(tripId), existing)) throw new Error("share_record_changed");
+  const record = saveTripShareRecord(tripId, {
+    shareId: payload.shareId,
+    token: payload.token,
+    verifiedOwnerId: payload.verifiedOwnerId,
     includeBudget,
     revoked: false,
     ownerSessionLimitation: "Anonymous Auth: после потери браузерной сессии управление ссылкой не восстанавливается до появления постоянных аккаунтов.",
-  };
-  saveTripShareRecord(record);
+  });
   if (record.shareId && record.shareId !== existing?.shareId) {
     trackEvent("trip_share_created", {
-      ...getTripAnalyticsContext(),
+      ...getTripAnalyticsContext(tripState.trip),
       collaboration_id: record.shareId,
       actor_role: "owner",
       access_mode: "view",
@@ -8368,37 +8528,52 @@ async function publishTripShare(options = {}) {
   return record;
 }
 
-async function updatePublishedTripShare(options = {}) {
-  const existing = getTripShareRecord();
-  if (!existing?.shareId || existing.revoked) return null;
-  if (!existing.token) return publishTripShare({ includeBudget: options.includeBudget ?? existing.includeBudget });
-  const includeBudget = isCurrentGroupTrip() ? false : (options.includeBudget ?? (existing.includeBudget !== false));
-  const payload = await callTripShareFunction("update", {
-    tripId: state.trip.id,
-    token: existing.token,
-    includeBudget,
-    schemaVersion: TRIP_SHARE_SCHEMA_VERSION,
-    state: buildPublishedTripState({ includeBudget }),
-  }, { requireOwner: true });
-  const record = {
-    ...existing,
-    shareId: payload.shareId || existing.shareId,
-    includeBudget,
-    revoked: false,
-  };
-  saveTripShareRecord(record);
-  return record;
+async function updatePublishedTripShare(options = {}, tripState = state) {
+  const tripId = tripState.trip.id;
+  const version = authStateVersion;
+  const snapshot = structuredClone(tripState);
+  const existing = getVerifiedTripShareRecord(tripId) || await verifyTripShareRecord(tripId);
+  assertCurrentAuthState(version);
+  if (!existing?.shareId || !existing.token || existing.revoked || existing.orphaned) return null;
+  const includeBudget = snapshot.trip.isGroupTrip !== true && (options.includeBudget ?? existing.includeBudget !== false);
+  try {
+    const payload = await callTripShareFunction("update", {
+      tripId,
+      token: existing.token,
+      includeBudget,
+      schemaVersion: TRIP_SHARE_SCHEMA_VERSION,
+      state: buildPublishedTripState({ includeBudget }, snapshot),
+    }, { requireOwner: true, expectedShareOwnerId: existing.verifiedOwnerId });
+    assertCurrentAuthState(version);
+    if (existing.verifiedOwnerId !== tripShareAuthOwnerId) return null;
+    if (payload.shareId !== existing.shareId) throw new Error("share_record_mismatch");
+    if (!isSameShareGeneration(getTripShareRecord(tripId), existing) || getTripShareRecord(tripId)?.orphaned) return null;
+    return saveTripShareRecord(tripId, { ...existing, includeBudget, lastSyncError: "" });
+  } catch (error) {
+    if (version === authStateVersion && existing.verifiedOwnerId === tripShareAuthOwnerId
+      && isSameShareGeneration(getTripShareRecord(tripId), existing)) {
+      quarantineTripShareRecord(tripId, error);
+    }
+    throw error;
+  }
 }
 
-async function ensureTripSharePublished(options = {}) {
-  const existing = getTripShareRecord();
-  // Осиротевшую запись обновлять некуда: строки этого владельца в базе нет.
-  // Публикуем заново — адрес ссылки при этом меняется, поэтому происходит
-  // это только по действию человека, а не в фоне.
-  if (existing?.shareId && existing.token && !existing.revoked && !existing.orphaned) {
-    return updatePublishedTripShare({ includeBudget: options.includeBudget ?? existing.includeBudget });
+async function ensureTripSharePublished(options = {}, tripState = state) {
+  const existing = getTripShareRecord(tripState.trip.id);
+  if (existing?.shareId && !isRevokedTripShareRecord(existing)) {
+    const updated = await updatePublishedTripShare(options, tripState);
+    if (!updated) throw new Error("share_record_unverified");
+    return updated;
   }
-  return publishTripShare(options);
+  return publishTripShare(options, tripState);
+}
+
+function quarantineTripShareRecord(tripId, error) {
+  if (!["share_record_mismatch", "share_generation_changed", "share_not_found", "share_revoked"].includes(error?.message)) return;
+  const record = getTripShareRecord(tripId);
+  if (!record) return;
+  shareRecords[tripId] = { ...record, orphaned: true, lastSyncError: error.message };
+  persistShareRecords();
 }
 
 // Осечки фоновой синхронизации бывают разные и лечатся по-разному, а прежде
@@ -8420,7 +8595,7 @@ function classifyTripShareSyncError(error) {
   // переименовали, маршрут увело. Считать это потерянной ссылкой значит
   // у всех разом остановить синхронизацию здоровых ссылок и попросить
   // создать их заново; такую осечку надо переживать как временную.
-  if (code === "share_not_found") return "orphaned";
+  if (["share_not_found", "share_record_mismatch", "share_generation_changed", "share_revoked"].includes(code)) return "orphaned";
   // Сеть, перегрузка, пятисотка — попробуем ещё раз, молча. Сюда же голая
   // четырёхсотка без кода: код потерянной ссылки разобран выше, а значит
   // здесь адрес функции, а не ссылка, и переживать это надо как временное.
@@ -8428,58 +8603,78 @@ function classifyTripShareSyncError(error) {
   return "final";
 }
 
-function reportTripShareSyncFailure(kind, error) {
-  const record = getTripShareRecord();
+function reportTripShareSyncFailure(tripId, kind, error) {
+  const record = getTripShareRecord(tripId);
   if (record) {
-    // Причина ложится в запись: на телефоне консоли нет, а строка состояния
-    // в шторке ссылки есть.
-    saveTripShareRecord({ ...record, orphaned: kind === "orphaned", lastSyncError: String(error?.message || kind) });
-    renderTripLinkOptions();
+    shareRecords[tripId] = { ...record, lastSyncError: String(error?.message || kind) };
+    persistShareRecords();
   }
-  // Один и тот же повод не повторяем: чип на каждое сохранение — это шум,
-  // из-за которого перестают читать и настоящие сообщения.
-  if (tripShareSyncReported === kind) return;
-  tripShareSyncReported = kind;
+  if (currentScreen !== "trip" || state.trip.id !== tripId || isReadOnlyMode()) return;
+  renderTripLinkOptions();
+  if (tripShareSyncReports.get(tripId) === kind) return;
+  tripShareSyncReports.set(tripId, kind);
   showToast(
     kind === "orphaned"
-      ? window.t("share.link.sync.orphaned")
+      ? window.t("share.link.recovery.error")
       : window.t("share.link.sync.error"),
   );
 }
 
-function schedulePublishedTripSync({ attempt = 0 } = {}) {
-  const record = getTripShareRecord();
-  if (!record?.shareId || record.revoked || record.orphaned || isReadOnlyMode()) return;
-  window.clearTimeout(tripShareSyncTimer);
-  tripShareSyncTimer = window.setTimeout(async () => {
-    if (tripShareSyncInFlight) {
-      schedulePublishedTripSync({ attempt });
+function schedulePublishedTripSync() {
+  const tripId = state.trip.id;
+  const record = getTripShareRecord(tripId);
+  if (!record?.shareId || !record.token || record.revoked || record.orphaned || isReadOnlyMode()) return;
+  window.clearTimeout(tripShareSyncJobs.get(tripId)?.timer);
+  const version = authStateVersion;
+  const ownerId = tripShareAuthOwnerId;
+  const job = { timer: null };
+  tripShareSyncJobs.set(tripId, job);
+
+  async function sync(attempt) {
+    if (version !== authStateVersion || tripShareSyncJobs.get(tripId) !== job) return;
+    if (ownerId !== tripShareAuthOwnerId) {
+      tripShareSyncJobs.delete(tripId);
       return;
     }
-    tripShareSyncInFlight = true;
+    const current = getTripShareRecord(tripId);
+    const tripState = tripStore.trips.find((entry) => entry.id === tripId)?.state;
+    if (!tripState || current?.token !== record.token || current.revoked || current.orphaned) {
+      tripShareSyncJobs.delete(tripId);
+      return;
+    }
+    if (tripShareSyncInFlight.has(tripId)) {
+      job.timer = window.setTimeout(() => sync(attempt), TRIP_SHARE_SYNC_DEBOUNCE_MS);
+      return;
+    }
+    tripShareSyncInFlight.add(tripId);
+    let retry = false;
     try {
-      await updatePublishedTripShare();
-      tripShareSyncReported = "";
-      const synced = getTripShareRecord();
-      if (synced?.lastSyncError) saveTripShareRecord({ ...synced, lastSyncError: "", orphaned: false });
+      const synced = await updatePublishedTripShare({}, tripState);
+      if (synced) tripShareSyncReports.delete(tripId);
     } catch (error) {
+      if (version !== authStateVersion || ownerId !== tripShareAuthOwnerId || tripShareSyncJobs.get(tripId) !== job) return;
       const kind = classifyTripShareSyncError(error);
       console.warn("Опубликованная поездка не обновилась:", error);
       if (kind === "silent") return;
       if (kind === "retry" && attempt < TRIP_SHARE_SYNC_RETRIES) {
-        window.setTimeout(() => schedulePublishedTripSync({ attempt: attempt + 1 }), TRIP_SHARE_SYNC_RETRY_MS * (attempt + 1));
+        retry = true;
+        job.timer = window.setTimeout(() => sync(attempt + 1), TRIP_SHARE_SYNC_RETRY_MS * (attempt + 1));
         return;
       }
-      reportTripShareSyncFailure(kind, error);
+      if (getTripShareRecord(tripId)?.token === record.token) reportTripShareSyncFailure(tripId, kind, error);
     } finally {
-      tripShareSyncInFlight = false;
+      if (version === authStateVersion) tripShareSyncInFlight.delete(tripId);
+      if (!retry && tripShareSyncJobs.get(tripId) === job) tripShareSyncJobs.delete(tripId);
     }
-  }, TRIP_SHARE_SYNC_DEBOUNCE_MS);
+  }
+  job.timer = window.setTimeout(() => sync(0), TRIP_SHARE_SYNC_DEBOUNCE_MS);
 }
 
-function renderTripLinkOptions(record = getTripShareRecord()) {
+function renderTripLinkOptions() {
   const panel = $("#tripLinkOptions");
   if (!panel) return;
+  const candidate = getTripShareRecord();
+  const record = getVerifiedTripShareRecord();
   const includeInput = $("#tripLinkIncludeBudget");
   if (includeInput && record) includeInput.checked = isCurrentGroupTrip() ? false : record.includeBudget !== false;
   renderGroupTripShareSurface();
@@ -8487,28 +8682,78 @@ function renderTripLinkOptions(record = getTripShareRecord()) {
   const status = $("#tripShareLinkStatus");
   const copyButton = $("#copyTripLinkButton");
   const revokeButton = $("#revokeTripLinkButton");
-  const hasActiveLink = Boolean(record?.token && !record.revoked);
+  const hasActiveLink = !isReadOnlyMode() && Boolean(record?.token && !record.revoked && !record.orphaned);
+  const recovery = $("#tripShareRecovery");
+  if (recovery) recovery.hidden = isReadOnlyMode() || hasActiveLink;
+  if (includeInput) includeInput.disabled ||= !hasActiveLink && Boolean(shareRecords[state.trip.id]);
   if (input) input.value = hasActiveLink ? buildTripShareUrl(record.token) : "";
-  if (copyButton) copyButton.disabled = !hasActiveLink && !isSupabaseConfigured();
+  if (copyButton) copyButton.disabled = !hasActiveLink;
   if (revokeButton) revokeButton.disabled = !hasActiveLink;
   if (status) {
     // Осечка синхронизации живёт здесь, а не только в чипе: чип исчезает, а
     // вопрос «почему не обновляется» остаётся, и на телефоне ответить на
     // него больше негде.
-    const orphaned = Boolean(record?.orphaned);
+    const orphaned = Boolean(candidate?.orphaned);
     status.classList.toggle("error", !isSupabaseConfigured() || orphaned);
     status.textContent = !isSupabaseConfigured()
       ? window.t("share.link.status.not.configured")
       : orphaned
-        ? window.t("share.link.status.orphaned")
+        ? window.t("share.link.recovery.error")
         : hasActiveLink
           ? window.t("share.link.status.active")
           : window.t("share.link.status.empty");
   }
 }
 
+function resetTripShareRecovery() {
+  const recovery = $("#tripShareRecovery");
+  const input = $("#tripShareRecoveryInput");
+  const status = $("#tripShareRecoveryStatus");
+  if (recovery) recovery.open = false;
+  if (input) input.value = "";
+  if (status) status.textContent = "";
+}
+
+async function restoreTripShareLink() {
+  if (isReadOnlyMode()) return;
+  const tripState = state;
+  const tripId = tripState.trip.id;
+  const version = authStateVersion;
+  const existing = shareRecords[tripId];
+  const status = $("#tripShareRecoveryStatus");
+  const link = $("#tripShareRecoveryInput").value.trim();
+  try {
+    const token = new URL(link).searchParams.get("share");
+    if (!token) throw new Error("share_record_mismatch");
+    const payload = await readOwnedTripShare(tripId, token);
+    if (!isActiveShareView(tripState, version) || payload.verifiedOwnerId !== tripShareAuthOwnerId
+      || !$("#shareSheet").classList.contains("open")) return;
+    if (shareRecords[tripId] !== existing || Boolean(payload.isGroupTrip) !== isCurrentGroupTrip()) {
+      throw new Error("share_record_mismatch");
+    }
+    saveTripShareRecord(tripId, {
+      shareId: payload.shareId,
+      token,
+      verifiedOwnerId: payload.verifiedOwnerId,
+      includeBudget: payload.includeBudget !== false,
+      revoked: false,
+    });
+    resetTripShareRecovery();
+    openShareModePanel = isCurrentGroupTrip() ? "organizer" : "ordinary";
+    renderTripLinkOptions();
+    if (isCurrentGroupTrip()) await refreshGroupTripContext();
+  } catch {
+    if (isActiveShareView(tripState, version) && $("#shareSheet").classList.contains("open")) {
+      status.textContent = window.t("share.link.recovery.error");
+    }
+  }
+}
+
 async function showTripLinkOptions(profileReady = false) {
   if (isReadOnlyMode()) return;
+  const tripState = state;
+  const version = authStateVersion;
+  const ownerId = tripShareAuthOwnerId;
   const activeMode = getActiveTripShareMode();
   if (activeMode === "organizer") {
     requestShareModeSwitch("ordinary");
@@ -8518,10 +8763,20 @@ async function showTripLinkOptions(profileReady = false) {
     pendingShareModeSwitch = "";
     openShareModePanel = openShareModePanel === "ordinary" ? null : "ordinary";
     renderTripLinkOptions();
+    if (openShareModePanel === "ordinary") {
+      try {
+        await verifyTripShareRecord(tripState.trip.id);
+      } catch {
+        // A link without ownership and trip proof stays hidden.
+      }
+      if (isActiveShareView(tripState, version)) renderTripLinkOptions();
+    }
     return;
   }
-  if (!profileReady) {
-    await requireProfileForSharedAction("publish_link", () => showTripLinkOptions(true));
+  if (profileReady !== true) {
+    await requireProfileForSharedAction("publish_link", () => {
+      if (isActiveShareView(tripState, version) && (!ownerId || ownerId === tripShareAuthOwnerId)) return showTripLinkOptions(true);
+    });
     return;
   }
   $("#tripPdfOptions")?.classList.add("hidden");
@@ -8529,71 +8784,106 @@ async function showTripLinkOptions(profileReady = false) {
   state.trip.shareModeEpoch = new Date().toISOString();
   renderTripLinkOptions();
   try {
-    const record = await ensureTripSharePublished({ includeBudget: $("#tripLinkIncludeBudget")?.checked ?? true });
-    renderTripLinkOptions(record);
+    await ensureTripSharePublished({ includeBudget: $("#tripLinkIncludeBudget")?.checked ?? true }, tripState);
+    if (!isActiveShareView(tripState, version)) return;
+    renderTripLinkOptions();
     showToast(window.t("share.link.opened"));
     trackEvent("share_method_selected", { ...getTripAnalyticsContext(), share_context: "trip", share_format: "link", method: "link_access" });
   } catch {
+    if (!isActiveShareView(tripState, version)) return;
     renderTripLinkOptions();
     showToast(window.t(isSupabaseConfigured() ? "share.link.open.error" : "share.link.supabase.missing"));
   }
 }
 
 async function copyTripShareLink(profileReady = false) {
-  if (!profileReady) {
-    await requireProfileForSharedAction("copy_link", () => copyTripShareLink(true));
+  const tripState = state;
+  const version = authStateVersion;
+  const ownerId = tripShareAuthOwnerId;
+  if (profileReady !== true) {
+    await requireProfileForSharedAction("copy_link", () => {
+      if (isActiveShareView(tripState, version) && ownerId === tripShareAuthOwnerId) return copyTripShareLink(true);
+    });
     return;
   }
   try {
-    let record = getTripShareRecord();
-    if (!record?.token) record = await publishTripShare({ includeBudget: $("#tripLinkIncludeBudget")?.checked ?? true });
+    const record = getVerifiedTripShareRecord(tripState.trip.id);
+    if (!record?.token || record.revoked || record.orphaned || !isActiveShareView(tripState, version)) return;
     const url = buildTripShareUrl(record.token);
-    renderTripLinkOptions(record);
+    renderTripLinkOptions();
     await copyText(url);
+    if (!isActiveShareView(tripState, version)) return;
     showToast(window.t("share.link.copy.done"));
     trackEvent("share_completed", { ...getTripAnalyticsContext(), share_context: "trip", share_format: "link", method: "clipboard" });
   } catch {
+    if (!isActiveShareView(tripState, version)) return;
     renderTripLinkOptions();
     showToast(window.t(isSupabaseConfigured() ? "share.link.copy.error" : "share.link.supabase.missing"));
   }
 }
 
 async function updateTripShareBudgetVisibility(profileReady = false) {
-  const record = getTripShareRecord();
-  if (!record?.shareId) return;
-  if (!profileReady) {
-    await requireProfileForSharedAction("update_link", () => updateTripShareBudgetVisibility(true));
+  const tripState = state;
+  const version = authStateVersion;
+  const record = getVerifiedTripShareRecord();
+  const includeBudget = $("#tripLinkIncludeBudget")?.checked ?? true;
+  if (!record?.token || record.revoked || record.orphaned || isReadOnlyMode()) return;
+  if (profileReady !== true) {
+    await requireProfileForSharedAction("update_link", () => {
+      if (isActiveShareView(tripState, version) && getVerifiedTripShareRecord() === record) {
+        return updateTripShareBudgetVisibility(true);
+      }
+    });
     return;
   }
   try {
-    const updated = await updatePublishedTripShare({ includeBudget: $("#tripLinkIncludeBudget")?.checked ?? true });
-    renderTripLinkOptions(updated);
+    const updated = await updatePublishedTripShare({ includeBudget }, tripState);
+    if (!updated || !isActiveShareView(tripState, version)) return;
+    renderTripLinkOptions();
     showToast(window.t("share.link.updated"));
   } catch {
+    if (!isActiveShareView(tripState, version)) return;
+    renderTripLinkOptions();
     showToast(window.t("share.link.update.error"));
   }
 }
 
 async function revokeTripShareLink(profileReady = false) {
-  const record = getTripShareRecord();
-  if (!record?.shareId) return;
-  if (!profileReady) {
-    await requireProfileForSharedAction("revoke_link", () => revokeTripShareLink(true));
+  const tripState = state;
+  const tripId = tripState.trip.id;
+  const version = authStateVersion;
+  const record = getVerifiedTripShareRecord(tripId);
+  if (!record?.token || record.revoked || record.orphaned || isReadOnlyMode()) return;
+  if (profileReady !== true) {
+    await requireProfileForSharedAction("revoke_link", () => {
+      if (isActiveShareView(tripState, version) && getVerifiedTripShareRecord(tripId) === record) {
+        return revokeTripShareLink(true);
+      }
+    });
     return;
   }
   try {
     await callTripShareFunction("revoke", {
-      tripId: state.trip.id,
-      token: record.token || "",
-    }, { requireOwner: true });
-  } catch {
+      tripId,
+      token: record.token,
+    }, { requireOwner: true, expectedShareOwnerId: record.verifiedOwnerId });
+  } catch (error) {
+    if (version === authStateVersion && record.verifiedOwnerId === tripShareAuthOwnerId
+      && isSameShareGeneration(getTripShareRecord(tripId), record)) {
+      quarantineTripShareRecord(tripId, error);
+    }
+    if (!isActiveShareView(tripState, version)) return;
+    renderTripLinkOptions();
     showToast(window.t("share.link.revoke.error"));
     return;
   }
-  saveTripShareRecord({
+  if (version !== authStateVersion || record.verifiedOwnerId !== tripShareAuthOwnerId
+    || !isSameShareGeneration(getTripShareRecord(tripId), record)) return;
+  saveTripShareRecord(tripId, {
     ...record,
     revoked: true,
   });
+  if (!isActiveShareView(tripState, version)) return;
   openShareModePanel = null;
   pendingShareModeSwitch = "";
   groupTripContext = { loading: false, participants: [] };
@@ -10234,6 +10524,7 @@ async function startApp() {
 
 function showHomeScreen(source = null) {
   currentScreen = "home";
+  closeSheet("shareSheet");
   $("#introScreen").classList.add("hidden");
   $("#homeScreen").classList.remove("hidden");
   $("#ideasScreen")?.classList.add("hidden");
@@ -10285,8 +10576,17 @@ function showTripScreen(options = {}) {
 function openTrip(tripId, options = {}) {
   const entry = tripStore.trips.find((trip) => trip.id === tripId);
   if (!entry) return;
+  closeSheet("shareSheet");
+  openShareModePanel = null;
+  pendingShareModeSwitch = "";
+  groupTripContext = { loading: false, participants: [] };
+  authorExpenseProposals = [];
+  authorItemProposals = [];
+  organizerGroupMaterialsState = { attachments: [], deletingId: "", error: "", loadedTripId: "", loading: false, uploading: false };
   readOnlyShare = null;
   state = normalizeState(structuredClone(entry.state));
+  resetTripShareRecovery();
+  renderTripLinkOptions();
   if (options.persistNavigation !== false) {
     try {
       localStorage.setItem(ACTIVE_TRIP_STORAGE_KEY, tripId);
@@ -12583,6 +12883,7 @@ function bindEvents() {
   $("#tripLinkIncludeBudget").addEventListener("change", updateTripShareBudgetVisibility);
   $("#copyTripLinkButton").addEventListener("click", copyTripShareLink);
   $("#revokeTripLinkButton").addEventListener("click", revokeTripShareLink);
+  $("#restoreTripShareLinkButton").addEventListener("click", restoreTripShareLink);
   $("#openTripPdfOptionsButton").addEventListener("click", showTripPdfOptions);
   $("#downloadTripPdfButton").addEventListener("click", downloadTripPdf);
   $("#shareTripPdfButton").addEventListener("click", shareTripPdf);

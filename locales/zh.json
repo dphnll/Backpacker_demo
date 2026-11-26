@@ -642,6 +642,8 @@
   "share.link.include.budget": "显示预算",
   "share.link.placeholder": "发布后会显示链接",
   "share.link.input.aria": "行程分享链接",
+  "share.link.recovery.action": "恢复现有链接",
+  "share.link.recovery.error": "无法验证此行程的链接。请粘贴该行程的有效链接，并使用所有者账户登录。",
   "share.link.copy": "复制",
   "share.link.hint": "只有作者可以管理行程；访客拥有只读权限。",
   "share.link.revoke": "撤销访问权限",

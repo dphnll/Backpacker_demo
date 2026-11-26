@@ -642,6 +642,8 @@
   "share.link.include.budget": "Afficher le budget",
   "share.link.placeholder": "Le lien apparaîtra après la publication",
   "share.link.input.aria": "Lien de partage de voyage",
+  "share.link.recovery.action": "Récupérer le lien existant",
+  "share.link.recovery.error": "Impossible de vérifier le lien de ce voyage. Collez son lien actif et connectez-vous avec le compte du propriétaire.",
   "share.link.copy": "Copier",
   "share.link.hint": "Seul l'auteur peut gérer le voyage ; les invités ont un accès en lecture seule.",
   "share.link.revoke": "Révoquer l'accès",

@@ -1104,6 +1104,15 @@
             <h3 data-i18n="share.ordinary.title">Поделиться с попутчиками</h3>
             <p class="field-hint" data-i18n="share.ordinary.hint">Для совместной поездки: можно показать смету и распределять расходы.</p>
             <button class="primary-button" id="openTripLinkButton" type="button" data-i18n="share.ordinary.action">Пригласить по ссылке</button>
+            <details id="tripShareRecovery" hidden>
+              <summary data-i18n="share.link.recovery.action">Восстановить существующую ссылку</summary>
+              <label class="field">
+                <span data-i18n="share.link.input.aria">Ссылка на поездку</span>
+                <input id="tripShareRecoveryInput" type="url" autocomplete="off" spellcheck="false" />
+              </label>
+              <button id="restoreTripShareLinkButton" class="ghost-button compact" type="button" data-i18n="share.link.recovery.action">Восстановить существующую ссылку</button>
+              <p id="tripShareRecoveryStatus" class="share-link-status" role="status"></p>
+            </details>
             <div class="share-mode-panel hidden" id="friendsTripManagementPanel">
               <div class="share-mode-link-slot" id="friendsTripLinkSlot">
                 <div class="trip-link-options hidden" id="tripLinkOptions">
@@ -1287,6 +1296,6 @@
     <script src="./private-trip-sync-core.js"></script>
     <script src="./private-trip-sync-client.js"></script>
     <script src="./i18n.js?v=organizer-mode-20260904"></script>
-    <script src="./app.js?v=organizer-mode-20260904&fix=home-currency-20261111"></script>
+    <script src="./app.js?v=organizer-mode-20260904&fix=share-recovery-20261126"></script>
   </body>
 </html>

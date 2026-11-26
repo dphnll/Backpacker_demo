@@ -642,6 +642,8 @@
   "share.link.include.budget": "Show budget",
   "share.link.placeholder": "The link will appear after publishing",
   "share.link.input.aria": "Trip share link",
+  "share.link.recovery.action": "Restore existing link",
+  "share.link.recovery.error": "Could not verify the link for this trip. Paste its active link and sign in as its owner.",
   "share.link.copy": "Copy",
   "share.link.hint": "Only the author can manage the trip; guests have read-only access.",
   "share.link.revoke": "Revoke access",
