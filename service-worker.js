@@ -1,11 +1,11 @@
-const CACHE_NAME = "backpacker-pwa-v148";
+const CACHE_NAME = "backpacker-pwa-v149";
 const APP_SHELL = [
   "./",
   "./styles.css?v=organizer-mode-20260904",
   "./app-qr.js",
   "./analytics-source-contract.js?v=referral-arrival-20260829",
   "./financial-core.js",
-  "./trip-date-core.js",
+  "./trip-date-core.js?v=virtual-days-20261127",
   "./trip-draft-quantity-core.js",
   "./trip-draft-ai-core.js?v=i18n-ai-draft-20260824",
   "./link-intake-ui-core.js",
@@ -28,7 +28,7 @@ const APP_SHELL = [
   "./locales/de.json",
   "./locales/hy.json",
   "./locales/zh.json",
-  "./app.js?v=organizer-mode-20260904&fix=virtual-days-20261127",
+  "./app.js?v=organizer-mode-20260904&fix=virtual-days-cache-20261127",
   "./analytics-config.js?v=2",
   "./supabase-config.public.js?v=1",
   "./vendor/pdf-lib.min.js",
