@@ -358,6 +358,7 @@
   "trip.setup.validation.title.required": "Введите название поездки",
   "trip.setup.validation.destination.required": "Введите направление",
   "trip.setup.validation.date.range": "Дата окончания не может быть раньше даты начала",
+  "trip.setup.validation.date.virtual.limit": "Максимальная длительность поездки без дат — {count} дней",
   "trip.setup.validation.budget": "Проверьте сумму: для копеек используйте 1–2 цифры после точки или запятой.",
   "trip.setup.reset": "Сбросить",
   "trip.setup.save": "Сохранить",

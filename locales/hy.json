@@ -358,6 +358,7 @@
   "trip.setup.validation.title.required": "Մուտքագրեք ուղևորության անունը",
   "trip.setup.validation.destination.required": "Մուտքագրեք նպատակակետ",
   "trip.setup.validation.date.range": "Ավարտի ամսաթիվը չի կարող ավելի վաղ լինել մեկնարկի ամսաթվից",
+  "trip.setup.validation.date.virtual.limit": "Առանց ամսաթվերի ուղևորությունը կարող է տևել մինչև {count} օր",
   "trip.setup.validation.budget": "Ստուգեք գումարը: Օգտագործեք մեկ կամ երկու նիշ տասնորդական կետից կամ ցենտների համար ստորակետից հետո:",
   "trip.setup.reset": "Վերականգնել",
   "trip.setup.save": "Պահպանել",

@@ -6,11 +6,12 @@
   "use strict";
 
   const VIRTUAL_DAY_PREFIX = "day-";
+  const MAX_VIRTUAL_TRIP_DAYS = 60;
 
   function normalizeTripDayCount(value, fallback = 1) {
     const count = Math.ceil(Number(value));
     if (!Number.isFinite(count) || count <= 0) return fallback;
-    return Math.max(1, Math.min(60, count));
+    return Math.max(1, Math.min(MAX_VIRTUAL_TRIP_DAYS, count));
   }
 
   function getVirtualDayIndex(value = "") {
@@ -66,6 +67,27 @@
     });
   }
 
+  function migrateRealItemDatesToVirtualDays(items = [], previousTrip = {}, nextTrip = {}) {
+    if (nextTrip.startDate || nextTrip.endDate) return null;
+    const startDate = previousTrip.startDate || previousTrip.endDate;
+    const endDate = previousTrip.endDate || startDate;
+    const dayCount = getCalendarDayCount(startDate, endDate);
+    if (!dayCount) return null;
+    if (dayCount > MAX_VIRTUAL_TRIP_DAYS) return { dayCount, items, movedCount: 0 };
+
+    const trip = { startDate, endDate };
+    const unscheduled = moveOutOfRangeItemDatesToUnscheduled(items, trip);
+    return {
+      dayCount,
+      movedCount: unscheduled.movedCount,
+      items: unscheduled.items.map((item) => {
+        if (!isDateInTripRange(item?.date, trip)) return item;
+        const dayIndex = getCalendarDayCount(startDate, item.date);
+        return { ...item, date: `${VIRTUAL_DAY_PREFIX}${dayIndex}` };
+      }),
+    };
+  }
+
   function isDateInTripRange(date = "", trip = {}) {
     if (!isValidIsoDate(date)) return false;
     if (!isValidIsoDate(trip.startDate) || !isValidIsoDate(trip.endDate) || trip.endDate < trip.startDate) return true;
@@ -98,10 +120,12 @@
 
   return {
     VIRTUAL_DAY_PREFIX,
+    MAX_VIRTUAL_TRIP_DAYS,
     getCalendarDayCount,
     getDateForTripDay,
     getVirtualDayIndex,
     isDateInTripRange,
+    migrateRealItemDatesToVirtualDays,
     migrateVirtualItemDatesToRealDates,
     moveOutOfRangeItemDatesToUnscheduled,
     shouldMigrateVirtualDates,

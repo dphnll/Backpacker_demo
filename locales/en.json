@@ -358,6 +358,7 @@
   "trip.setup.validation.title.required": "Enter a trip name",
   "trip.setup.validation.destination.required": "Enter a destination",
   "trip.setup.validation.date.range": "The end date cannot be earlier than the start date",
+  "trip.setup.validation.date.virtual.limit": "Trips without dates can have up to {count} days",
   "trip.setup.validation.budget": "Check the amount. Use one or two digits after a decimal point or comma for cents.",
   "trip.setup.reset": "Reset",
   "trip.setup.save": "Save",

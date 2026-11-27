@@ -358,6 +358,7 @@
   "trip.setup.validation.title.required": "შეიყვანეთ მოგზაურობის სახელი",
   "trip.setup.validation.destination.required": "შეიყვანეთ დანიშნულება",
   "trip.setup.validation.date.range": "დასრულების თარიღი არ შეიძლება იყოს დაწყების თარიღზე ადრე",
+  "trip.setup.validation.date.virtual.limit": "უთარიღო მოგზაურობა შეიძლება გაგრძელდეს მაქსიმუმ {count} დღე",
   "trip.setup.validation.budget": "შეამოწმეთ თანხა. გამოიყენეთ ერთი ან ორი ციფრი ათწილადის ან მძიმის შემდეგ ცენტისთვის.",
   "trip.setup.reset": "გადატვირთვა",
   "trip.setup.save": "შენახვა",

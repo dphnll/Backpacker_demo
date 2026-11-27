@@ -358,6 +358,7 @@
   "trip.setup.validation.title.required": "Entrez un nom de voyage",
   "trip.setup.validation.destination.required": "Entrez une destination",
   "trip.setup.validation.date.range": "La date de fin ne peut pas être antérieure à la date de début",
+  "trip.setup.validation.date.virtual.limit": "Les voyages sans dates peuvent durer jusqu’à {count} jours",
   "trip.setup.validation.budget": "Vérifiez le montant. Utilisez un ou deux chiffres après un point décimal ou une virgule pour les centimes.",
   "trip.setup.reset": "Réinitialiser",
   "trip.setup.save": "Enregistrer",

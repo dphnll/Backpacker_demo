@@ -1,4 +1,4 @@
-const CACHE_NAME = "backpacker-pwa-v147";
+const CACHE_NAME = "backpacker-pwa-v148";
 const APP_SHELL = [
   "./",
   "./styles.css?v=organizer-mode-20260904",
@@ -28,7 +28,7 @@ const APP_SHELL = [
   "./locales/de.json",
   "./locales/hy.json",
   "./locales/zh.json",
-  "./app.js?v=organizer-mode-20260904&fix=share-recovery-20261126",
+  "./app.js?v=organizer-mode-20260904&fix=virtual-days-20261127",
   "./analytics-config.js?v=2",
   "./supabase-config.public.js?v=1",
   "./vendor/pdf-lib.min.js",

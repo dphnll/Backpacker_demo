@@ -243,6 +243,7 @@
   "trip.setup.validation.title.required": "请输入行程名称",
   "trip.setup.validation.destination.required": "请输入目的地",
   "trip.setup.validation.date.range": "结束日期不能早于开始日期",
+  "trip.setup.validation.date.virtual.limit": "无日期的行程最多可包含 {count} 天",
   "trip.setup.validation.budget": "请检查金额。小数点或逗号后最多使用一到两位数字表示分。",
   "trip.setup.reset": "重置",
   "trip.setup.save": "保存",

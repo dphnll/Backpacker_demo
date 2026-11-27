@@ -42,7 +42,7 @@ const ANALYTICS_DEFINITION_VERSION = "2026-06-25.1";
 const ONBOARDING_VERSION = "2026-06-25.1";
 const ONBOARDING_PREVIEW_PARAM = "onboarding";
 const TRAINER_VERSION = "2026-06-25.1";
-const APP_VERSION = "1.1.2.99";
+const APP_VERSION = "1.1.2.100";
 const APP_RELEASE_SUMMARY = "Clavelo доступен на семи языках интерфейса: русском, английском, французском, грузинском, немецком, армянском и упрощённом китайском.";
 const CHROME_EXTENSION_STORE_URL = "https://chromewebstore.google.com/detail/clavelo-travel-capture/okpfmpplfciccfddgibkcoliemfimifc";
 const IOS_INSTALL_DISMISS_KEY = `backpacker.iosInstall.dismissed.${APP_VERSION}`;
@@ -3878,6 +3878,7 @@ function renderItemTimeSlots(item) {
 }
 
 function renderItemDateSlots(item) {
+  if (isVirtualDayDate(item.date)) return renderTimeSlot(formatPlanDate(item.date));
   const [day, month, year] = getItemDateSlots(item.date);
   return `
     ${renderTimeSlot(day)}
@@ -4458,7 +4459,9 @@ function renderHome() {
     const trip = entry.state.trip;
     const style = entry.coverDataUrl ? ` style="--trip-cover: url('${escapeAttr(entry.coverDataUrl)}')"` : "";
     const statusLabel = getHomeTripStatusLabel(entry.id);
-    const cardDateRange = formatHomeTripCardDateRange(trip.startDate, trip.endDate);
+    const destination = trip.destination || window.t("home.trip.destination.missing");
+    const dayCount = formatHomeTripDayCount(trip);
+    const cardDateRange = trip.startDate || trip.endDate ? formatHomeTripCardDateRange(trip.startDate, trip.endDate) : "";
     return `
       <article class="home-card trip-list-card"${style}>
         <button class="trip-card-open" data-open-trip="${escapeAttr(entry.id)}" type="button">
@@ -4468,12 +4471,12 @@ function renderHome() {
           <div class="trip-card-title-block">
             <strong>${escapeHtml(trip.title || window.t("home.trip.untitled"))}</strong>
             <div class="trip-card-submeta">
-              <span>${escapeHtml(trip.destination || window.t("home.trip.destination.missing"))}</span>
-              <span>${escapeHtml(cardDateRange)}</span>
+              <span>${escapeHtml(cardDateRange ? destination : `${destination} · ${dayCount}`)}</span>
+              ${cardDateRange ? `<span>${escapeHtml(cardDateRange)}</span>` : ""}
             </div>
           </div>
           <div class="home-card-meta">
-            <span>${escapeHtml(formatHomeTripDayCount(trip))}</span>
+            ${cardDateRange ? `<span>${escapeHtml(dayCount)}</span>` : ""}
             <span>${escapeHtml(formatHomeCurrencyAmount(trip.budgetLimit, trip.currency))}</span>
           </div>
         </button>
@@ -4501,7 +4504,9 @@ function renderReceivedTrips() {
     return;
   }
   list.innerHTML = receivedShareCards.map((entry) => {
-    const dateText = formatHomeTripCardDateRange(entry.startDate, entry.endDate);
+    const dateText = entry.revoked
+      ? window.t("home.received.access.closed")
+      : entry.startDate || entry.endDate ? formatHomeTripCardDateRange(entry.startDate, entry.endDate) : "";
     const destinationText = entry.destination || window.t("home.trip.destination.missing");
     const dayCountText = entry.startDate || entry.endDate
       ? formatHomeTripDayCount({ startDate: entry.startDate, endDate: entry.endDate })
@@ -4525,12 +4530,12 @@ function renderReceivedTrips() {
           <div class="trip-card-title-block">
             <strong>${escapeHtml(entry.title || window.t("home.received.trip.untitled"))}</strong>
             <div class="trip-card-submeta">
-              <span>${escapeHtml(destinationText)}</span>
-              <span>${escapeHtml(entry.revoked ? window.t("home.received.access.closed") : dateText)}</span>
+              <span>${escapeHtml(dateText ? destinationText : `${destinationText} · ${dayCountText}`)}</span>
+              ${dateText ? `<span>${escapeHtml(dateText)}</span>` : ""}
             </div>
           </div>
           <div class="home-card-meta">
-            <span>${escapeHtml(dayCountText)}</span>
+            ${dateText ? `<span>${escapeHtml(dayCountText)}</span>` : ""}
             <span>${entry.includeBudget === false ? escapeHtml(window.t("home.received.budget.hidden")) : escapeHtml(formatHomeCurrencyAmount(entry.budgetLimit || 0, entry.currency || "RUB"))}</span>
           </div>
         </button>
@@ -6083,7 +6088,11 @@ function renderHeader() {
   const dates = getTripDates();
   const totals = getTotals();
   $("#tripTitle").textContent = state.trip.title || window.t("plan.trip.untitled");
-  $("#tripMeta").textContent = `${state.trip.destination || window.t("plan.trip.destination.missing")} · ${formatPlanTripDateRange(state.trip.startDate, state.trip.endDate)} · ${formatPlanDayCount(dates.length || 1)}`;
+  const { startDate, endDate, destination } = state.trip;
+  const tripMeta = [destination || window.t("plan.trip.destination.missing")];
+  if (startDate || endDate) tripMeta.push(formatPlanTripDateRange(startDate, endDate));
+  tripMeta.push(formatPlanDayCount(dates.length || 1));
+  $("#tripMeta").textContent = tripMeta.join(" · ");
   $("#tripBudgetMeta").textContent = canShowBudget()
     ? window.t("plan.trip.budget", { amount: formatPlanMoney(totals.budgetLimit) })
     : window.t("plan.trip.budget.hidden");
@@ -6107,7 +6116,7 @@ function renderPlan() {
       <header class="day-header">
         <div class="card-title-row">
           <h3>${escapeHtml(window.t("plan.day.label", { number: index + 1 }))}</h3>
-          <span class="day-date">${escapeHtml(formatPlanDate(date, { weekday: "short" }))}</span>
+          ${isVirtualDayDate(date) ? "" : `<span class="day-date">${escapeHtml(formatPlanDate(date, { weekday: "short" }))}</span>`}
           <span class="day-total">${escapeHtml(formatPlanMoney(total))}</span>
         </div>
       </header>
@@ -8249,7 +8258,7 @@ function syncTripDateInputs({ focusEnd = false } = {}) {
   const previousEndDate = endInput.value;
   endInput.min = startInput.value || "";
   endInput.disabled = !startInput.value;
-  if (startInput.value && endInput.value && endInput.value < startInput.value) {
+  if (!startInput.value || (endInput.value && endInput.value < startInput.value)) {
     endInput.value = "";
   }
   validateTripDateInputs();
@@ -8291,6 +8300,18 @@ function saveTrip(event) {
     return;
   }
   const previousTrip = { ...state.trip };
+  const { startInput, endInput } = getTripDateInputs();
+  const nextDates = { startDate: startInput.value, endDate: endInput.value };
+  const tripDates = window.BackpackerTripDates;
+  let virtualDays = null;
+  if (!nextDates.startDate && !nextDates.endDate && (previousTrip.startDate || previousTrip.endDate)) {
+    virtualDays = tripDates.migrateRealItemDatesToVirtualDays(state.items, previousTrip, nextDates);
+    if (virtualDays?.dayCount > tripDates.MAX_VIRTUAL_TRIP_DAYS) {
+      showToast(window.t("trip.setup.validation.date.virtual.limit", { count: tripDates.MAX_VIRTUAL_TRIP_DAYS }));
+      return;
+    }
+    if (virtualDays) state.items = virtualDays.items;
+  }
   const previousCurrency = state.trip.currency;
   if (previousCurrency !== data.currency) {
     convertTripCurrency(previousCurrency, data.currency);
@@ -8299,18 +8320,18 @@ function saveTrip(event) {
     ...state.trip,
     title: data.title.trim(),
     destination: data.destination.trim(),
-    startDate: data.startDate,
-    endDate: data.endDate,
+    ...nextDates,
+    dayCount: virtualDays?.dayCount ?? state.trip.dayCount,
     currency: data.currency,
     budgetLimit: previousCurrency === data.currency ? parseMoney(data.budgetLimit) : state.trip.budgetLimit,
     aiSourceText: String(data.aiSourceText || "").trim().slice(0, 30000),
     preferencesText: data.preferencesText.trim(),
   };
-  if (window.BackpackerTripDates?.migrateVirtualItemDatesToRealDates) {
-    state.items = window.BackpackerTripDates.migrateVirtualItemDatesToRealDates(state.items, previousTrip, state.trip);
+  if (tripDates?.migrateVirtualItemDatesToRealDates) {
+    state.items = tripDates.migrateVirtualItemDatesToRealDates(state.items, previousTrip, state.trip);
   }
-  const outOfRangeDateResult = window.BackpackerTripDates?.moveOutOfRangeItemDatesToUnscheduled?.(state.items, state.trip);
-  const outOfRangeMovedCount = outOfRangeDateResult?.movedCount || 0;
+  const outOfRangeDateResult = tripDates?.moveOutOfRangeItemDatesToUnscheduled?.(state.items, state.trip);
+  const outOfRangeMovedCount = virtualDays?.movedCount || outOfRangeDateResult?.movedCount || 0;
   if (outOfRangeDateResult?.items) {
     state.items = outOfRangeDateResult.items;
   }
@@ -12331,7 +12352,7 @@ function escapeAttr(value = "") {
 
 function handleNativeDateTimeClear(event) {
   if (event.key !== "Backspace" && event.key !== "Delete") return;
-  const input = event.target.closest?.("#itemForm input[name='date'], #itemForm input[name='startTime']");
+  const input = event.target.closest?.("#tripForm input[type='date'], #itemForm input[name='date'], #itemForm input[name='startTime']");
   if (!input || input.disabled || input.readOnly || !input.value) return;
 
   event.preventDefault();

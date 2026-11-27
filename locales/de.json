@@ -358,6 +358,7 @@
   "trip.setup.validation.title.required": "Geben Sie einen Reisenamen ein",
   "trip.setup.validation.destination.required": "Geben Sie ein Ziel ein",
   "trip.setup.validation.date.range": "Das Enddatum darf nicht vor dem Startdatum liegen",
+  "trip.setup.validation.date.virtual.limit": "Reisen ohne Datum können bis zu {count} Tage dauern",
   "trip.setup.validation.budget": "Überprüfen Sie den Betrag. Verwenden Sie für Cent eine oder zwei Nachkommastellen oder ein Komma.",
   "trip.setup.reset": "Zurücksetzen",
   "trip.setup.save": "Speichern",
